@@ -1,4 +1,4 @@
-import { HttpClient, HttpParams } from '@angular/common/http';
+import { HttpClient, HttpErrorResponse, HttpParams } from '@angular/common/http';
 import { Injectable, inject, signal } from '@angular/core';
 import { Observable, map, tap } from 'rxjs';
 import { environment } from '../../environments/environment';
@@ -89,6 +89,18 @@ interface UserPage {
 }
 
 /**
+ * Data of a bulk upload. `success: false` / empty data is an error; missing `errors` becomes an empty list,
+ * so the popup never breaks on a partly filled response.
+ */
+function uploadData<T extends { failed: number; errors: ImportRowError[] }>(res: ApiResponse<T> | null): T {
+  if (!res || res.success === false || !res.data) {
+    throw new HttpErrorResponse({ status: 400, error: { message: res?.message } });
+  }
+  const errors = res.data.errors ?? [];
+  return { ...res.data, errors, failed: res.data.failed ?? errors.length };
+}
+
+/**
  * Users list for the "All Users" page, backed by UserManagementController (/api/users).
  * `users` stays a signal so the component template did not need to change.
  */
@@ -119,6 +131,11 @@ export class UserManagementService {
       }),
       map(() => undefined),
     );
+  }
+
+  /** Reloads the list after a bulk change. A failed reload must not turn a successful upload into an error. */
+  private refresh(): void {
+    this.load().subscribe({ error: (e) => console.error('Users reload failed:', e) });
   }
 
   setStatus(
@@ -163,8 +180,8 @@ export class UserManagementService {
     const body = new FormData();
     body.append('file', file);
     return this.http.post<ApiResponse<DeleteImportResult>>(`${this.apiUrl}/bulk-delete/import`, body).pipe(
-      map((res) => res.data),
-      tap(() => this.load().subscribe()),
+      map(uploadData),
+      tap(() => this.refresh()),
     );
   }
 
@@ -178,9 +195,9 @@ export class UserManagementService {
     const body = new FormData();
     body.append('file', file);
     return this.http.post<ApiResponse<ImportResult>>(`${this.apiUrl}/import`, body).pipe(
-      map((res) => res.data),
+      map(uploadData),
       tap((r) => {
-        if (r.imported > 0) this.load().subscribe();
+        if (r.imported > 0) this.refresh();
       }),
     );
   }
@@ -203,9 +220,9 @@ export class UserManagementService {
     const body = new FormData();
     body.append('file', file);
     return this.http.post<ApiResponse<EnrollImportResult>>(`${this.apiUrl}/bulk-enrollment/import`, body).pipe(
-      map((res) => res.data),
+      map(uploadData),
       tap((r) => {
-        if (r.usersCreated > 0) this.load().subscribe();
+        if (r.usersCreated > 0) this.refresh();
       }),
     );
   }
@@ -221,7 +238,7 @@ export class UserManagementService {
     body.append('file', file);
     return this.http
       .post<ApiResponse<UnenrollImportResult>>(`${this.apiUrl}/bulk-enrollment/unenroll-import`, body)
-      .pipe(map((res) => res.data));
+      .pipe(map(uploadData));
   }
 
   bulkUnenroll(courseId: number, userIds: readonly number[]): Observable<BulkEnrollResult> {

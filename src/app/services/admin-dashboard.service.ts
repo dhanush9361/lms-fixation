@@ -40,6 +40,16 @@ interface ApiResponse<T> {
   data: T;
 }
 
+/** A missing series becomes empty; null / invalid values become 0, so the charts never break. */
+const toSeries = (series: DashboardSeries | null | undefined): DashboardSeries => {
+  const labels = series?.labels ?? [];
+  const values = labels.map((_, index) => {
+    const value = Number(series?.values?.[index] ?? 0);
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  });
+  return { ...series, labels, values, total: values.reduce((sum, value) => sum + value, 0) };
+};
+
 @Injectable({ providedIn: 'root' })
 export class AdminDashboardService {
   private readonly http = inject(HttpClient);
@@ -49,6 +59,19 @@ export class AdminDashboardService {
   getAdminDashboard(period: DashboardPeriod): Observable<AdminDashboardData> {
     return this.http
       .get<ApiResponse<AdminDashboardData>>(this.url, { params: new HttpParams().set('period', period) })
-      .pipe(map(({ data }) => data));
+      .pipe(
+        map((res) => {
+          // A failed or empty response must show the error state, not zeros.
+          if (!res || res.success === false || !res.data) {
+            throw new Error(res?.message || 'Invalid dashboard response');
+          }
+          return {
+            ...res.data,
+            logins: toSeries(res.data.logins),
+            newSignups: toSeries(res.data.newSignups),
+            revenue: toSeries(res.data.revenue),
+          };
+        }),
+      );
   }
 }

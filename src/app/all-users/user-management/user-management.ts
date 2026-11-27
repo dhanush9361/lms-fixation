@@ -230,20 +230,25 @@ export class UserManagement implements OnInit {
   }
 
   protected onUnenrolled(r: UnenrollImportResult): void {
-    this.notify(`${r.unenrolled} user(s) unenrolled`);
+    this.notifyUpload(r.failed, `${r.unenrolled} user(s) unenrolled`);
   }
 
   protected onDeleted(r: DeleteImportResult): void {
     this.selected.set(new Set());
-    this.notify(`${r.deleted} user(s) deleted`);
+    this.notifyUpload(r.failed, `${r.deleted} user(s) deleted`);
   }
 
   protected onEnrollImported(r: EnrollImportResult): void {
-    this.notify(`${r.enrolled} enrollment(s) saved, ${r.usersCreated} new user(s) created`);
+    this.notifyUpload(r.failed, `${r.enrolled} enrollment(s) saved, ${r.usersCreated} new user(s) created`);
   }
 
   protected onImported(r: ImportResult): void {
-    this.notify(`${r.imported} user(s) imported`);
+    this.notifyUpload(r.failed, `${r.imported} user(s) imported`);
+  }
+
+  /** All rows done -> the success message; some rows rejected -> the counts (the popup lists the reasons). */
+  private notifyUpload(failed: number, summary: string): void {
+    this.notify(failed === 0 ? 'File uploaded successfully.' : `${summary}, ${failed} row(s) failed`);
   }
 
   private errorText(error: HttpErrorResponse, fallback: string): string {

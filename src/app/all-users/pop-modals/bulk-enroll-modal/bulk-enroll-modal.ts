@@ -2,8 +2,15 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { ChangeDetectionStrategy, Component, DestroyRef, computed, inject, input, output, signal } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { EnrollImportResult, ImportRowError, UnenrollImportResult, UserManagementService } from '../../../services/user-management.service';
-
-const MAX_BYTES = 5 * 1024 * 1024;
+import {
+  GENERIC_ERROR_MESSAGE,
+  UNREADABLE_FILE_MESSAGE,
+  isValidTemplate,
+  readExcelFile,
+  saveBlob,
+  uploadErrorMessage,
+  validateExcelFile,
+} from '../../../services/bulk-upload.util';
 
 /**
  * Bulk Users menu - enroll / unenroll work from an Excel sheet:
@@ -15,7 +22,7 @@ const MAX_BYTES = 5 * 1024 * 1024;
   selector: 'app-bulk-enroll-modal',
   templateUrl: './bulk-enroll-modal.html',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  host: { '(document:keydown.escape)': 'close()' },
+  host: { '(document:keydown.escape)': 'onEscape()' },
 })
 export class BulkEnrollModal {
   private readonly api = inject(UserManagementService);
@@ -30,6 +37,9 @@ export class BulkEnrollModal {
   readonly unenrolled = output<UnenrollImportResult>();
 
   protected readonly isEnroll = computed(() => this.mode() === 'enroll');
+  /** Ignores the result of an older file selection. */
+  private pickId = 0;
+
   protected readonly file = signal<File | null>(null);
   protected readonly submitting = signal(false);
   protected readonly error = signal<string | null>(null);
@@ -42,30 +52,46 @@ export class BulkEnrollModal {
     () => (this.enrollResult() ?? this.unenrollResult())?.errors ?? [],
   );
 
+  /** Used by Cancel / X. During an upload, closing the popup also stops the request. */
   protected close(): void {
-    if (!this.submitting()) this.closed.emit();
+    this.clear();
+    this.enrollResult.set(null);
+    this.unenrollResult.set(null);
+    this.closed.emit();
   }
 
-  protected pick(event: Event): void {
+  /** An accidental Esc must not stop a running upload. */
+  protected onEscape(): void {
+    if (!this.submitting()) this.close();
+  }
+
+  protected async pick(event: Event): Promise<void> {
     const input = event.target as HTMLInputElement;
     const f = input.files?.[0] ?? null;
     input.value = '';
+    // Cancelling the file dialog changes nothing; a running upload keeps its own file.
+    if (!f || this.submitting()) return;
+
+    // A new selection replaces the old file, error and result.
+    const pickId = ++this.pickId;
+    this.file.set(null);
     this.error.set(null);
     this.enrollResult.set(null);
     this.unenrollResult.set(null);
-    if (!f) return;
-    if (!f.name.toLowerCase().endsWith('.xlsx')) {
-      this.file.set(null);
-      return this.error.set('Only .xlsx files are supported. Please use the sample template.');
+
+    const problem = validateExcelFile(f);
+    if (problem) return this.error.set(problem);
+
+    try {
+      const copy = await readExcelFile(f);
+      if (pickId === this.pickId) this.file.set(copy);
+    } catch {
+      if (pickId === this.pickId) this.error.set(UNREADABLE_FILE_MESSAGE);
     }
-    if (f.size > MAX_BYTES) {
-      this.file.set(null);
-      return this.error.set('File is larger than 5 MB.');
-    }
-    this.file.set(f);
   }
 
   protected clear(): void {
+    this.pickId++;
     this.file.set(null);
     this.error.set(null);
   }
@@ -76,8 +102,13 @@ export class BulkEnrollModal {
     (mode === 'enroll' ? this.api.downloadEnrollTemplate() : this.api.downloadUnenrollTemplate())
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe({
-        next: (blob) => this.save(blob, `${mode}-users-template.xlsx`),
-        error: () => this.error.set('Unable to download the template. Please try again.'),
+        next: (blob) => {
+          if (!isValidTemplate(blob)) return this.error.set(GENERIC_ERROR_MESSAGE);
+          this.error.set(null);
+          const operation = mode === 'enroll' ? 'Bulk Enrollment' : 'Bulk Unenrollment';
+          saveBlob(blob, `${operation} - sample Excel template.xlsx`);
+        },
+        error: () => this.error.set(GENERIC_ERROR_MESSAGE),
       });
   }
 
@@ -95,7 +126,7 @@ export class BulkEnrollModal {
           next: (r) => {
             this.done();
             this.enrollResult.set(r);
-            if (r.enrolled > 0 || r.usersCreated > 0) this.imported.emit(r);
+            if (r.enrolled > 0 || r.usersCreated > 0 || (r.failed === 0 && r.total > 0)) this.imported.emit(r);
             if (r.failed === 0) this.closed.emit();
           },
           error: (e: HttpErrorResponse) => this.fail(e),
@@ -108,7 +139,7 @@ export class BulkEnrollModal {
           next: (r) => {
             this.done();
             this.unenrollResult.set(r);
-            if (r.unenrolled > 0) this.unenrolled.emit(r);
+            if (r.unenrolled > 0 || (r.failed === 0 && r.total > 0)) this.unenrolled.emit(r);
             if (r.failed === 0) this.closed.emit();
           },
           error: (e: HttpErrorResponse) => this.fail(e),
@@ -123,10 +154,8 @@ export class BulkEnrollModal {
 
   private fail(e: HttpErrorResponse): void {
     this.submitting.set(false);
-    const msg: unknown = e?.error?.message;
-    this.error.set(
-      e.status >= 400 && e.status < 500 && typeof msg === 'string' ? msg : 'Upload failed. Please try again.',
-    );
+    // The selected file is kept, so the user can click Upload again to retry.
+    this.error.set(uploadErrorMessage(e));
   }
 
   protected downloadErrors(): void {
@@ -134,15 +163,6 @@ export class BulkEnrollModal {
     if (!rows.length) return;
     const esc = (v: string | number) => `"${String(v).replace(/"/g, '""')}"`;
     const csv = ['Row,Email,Reason', ...rows.map((e) => [e.row || '', esc(e.email), esc(e.reason)].join(','))].join('\n');
-    this.save(new Blob([csv], { type: 'text/csv' }), `${this.mode()}-users-errors.csv`);
-  }
-
-  private save(blob: Blob, name: string): void {
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = name;
-    a.click();
-    URL.revokeObjectURL(url);
+    saveBlob(new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8' }), `${this.mode()}-users-errors.csv`);
   }
 }

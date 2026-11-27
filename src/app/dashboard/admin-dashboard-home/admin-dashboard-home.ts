@@ -1,7 +1,7 @@
 import { HttpErrorResponse } from '@angular/common/http';
 import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
 import { toObservable, toSignal } from '@angular/core/rxjs-interop';
-import { catchError, concat, map, of, switchMap, timer } from 'rxjs';
+import { Observable, catchError, concat, of, switchMap, timer } from 'rxjs';
 
 import {
   AdminDashboardData,
@@ -248,9 +248,10 @@ function dateRangeForPeriod(period: PeriodLabel, from: string, to: string): Date
     case 'Last 180 Days':
       return { from: shiftDateKey(today, -179), to: today };
     case 'Last Year': {
-      const [year, month, day] = today.split('-').map(Number);
+      // Exactly one year ending today: starts the day after this date last year (no extra day).
+      const [nextYear, nextMonth, nextDay] = shiftDateKey(today, 1).split('-').map(Number);
       return {
-        from: dateAtUtc(year - 1, month - 1, day).toISOString().slice(0, 10),
+        from: dateAtUtc(nextYear - 1, nextMonth - 1, nextDay).toISOString().slice(0, 10),
         to: today,
       };
     }
@@ -274,6 +275,24 @@ function apiPeriodForRange(range: DateRange): DashboardPeriod {
   return 'YEAR';
 }
 
+const API_PERIODS: DashboardPeriod[] = ['WEEK', 'MONTH', 'YEAR'];
+
+/** API reports to try, in order. A bigger one is requested only if the smaller one doesn't cover the dates. */
+function apiPeriodsFor(period: PeriodLabel, range: DateRange): DashboardPeriod[] {
+  switch (period) {
+    case 'This Week':
+      return ['WEEK'];
+    case 'This Month':
+      return ['MONTH']; // also in the first 7 days of a month
+    case 'Last 30 Days':
+      return ['MONTH', 'YEAR'];
+    case 'Last Year':
+      return ['YEAR'];
+    default:
+      return API_PERIODS.slice(API_PERIODS.indexOf(apiPeriodForRange(range)));
+  }
+}
+
 function formatDateLabel(value: string, includeYear: boolean): string {
   const [year, month, day] = value.split('-').map(Number);
   return new Intl.DateTimeFormat('en', {
@@ -286,7 +305,12 @@ function formatDateLabel(value: string, includeYear: boolean): string {
 
 function filterDailySeries(series: DashboardSeries, range: DateRange): DashboardSeries | null {
   if (series.labels.length !== series.values.length) return null;
-  if (series.labels.length === 0 || daysBetween(range) > 366) return null;
+  if (daysBetween(range) > 366) return null;
+
+  // No records at all: every day of the selected range is 0.
+  if (series.labels.length === 0) {
+    return buildDailySeries(new Map(), range);
+  }
 
   const countsByDate = new Map<string, number>();
   for (let index = 0; index < series.labels.length; index += 1) {
@@ -305,6 +329,13 @@ function filterDailySeries(series: DashboardSeries, range: DateRange): Dashboard
   );
   if (!dates.every((date) => countsByDate.has(date))) return null;
 
+  return buildDailySeries(countsByDate, range);
+}
+
+function buildDailySeries(countsByDate: Map<string, number>, range: DateRange): DashboardSeries {
+  const dates = Array.from({ length: daysBetween(range) }, (_, index) =>
+    shiftDateKey(range.from, index),
+  );
   const values = dates.map((date) => countsByDate.get(date) ?? 0);
   const includeYear = range.from.slice(0, 4) !== range.to.slice(0, 4);
   return {
@@ -454,24 +485,11 @@ export class AdminDashboardHome {
 
         return concat(
           of<DashboardState>({ status: 'loading' }),
-          this.api.getAdminDashboard(request.apiPeriod).pipe(
-            switchMap((data) =>
-              concat(
-                of(this.toLoadedState(data, request)),
-                timer(REFRESH_MS, REFRESH_MS).pipe(
-                  switchMap(() =>
-                    this.api.getAdminDashboard(request.apiPeriod).pipe(
-                      map((updatedData) => this.toLoadedState(updatedData, request)),
-                      catchError((error: unknown) =>
-                        of(this.toErrorState(error, request.online)),
-                      ),
-                    ),
-                  ),
-                ),
+          timer(0, REFRESH_MS).pipe(
+            switchMap(() =>
+              this.loadState(request).pipe(
+                catchError((error: unknown) => of(this.toErrorState(error, request.online))),
               ),
-            ),
-            catchError((error: unknown) =>
-              of(this.toErrorState(error, request.online)),
             ),
           ),
         );
@@ -545,9 +563,16 @@ export class AdminDashboardHome {
     const build = (series: DashboardSeries | undefined): AxisLabel[] => {
       const labels = series?.labels ?? [];
       const step = labels.length <= 8 ? 1 : Math.ceil(labels.length / 7);
+      const last = labels.length - 1;
       return labels
         .map((label, index) => ({ index, label, x: this.xAt(index, labels.length) }))
-        .filter(({ index }) => step === 1 || index === 0 || ((index + 1) % step === 0 && index >= 3));
+        .filter(
+          ({ index }) =>
+            step === 1 ||
+            index === 0 ||
+            index === last || // the end date of the range is always shown
+            ((index + 1) % step === 0 && index >= 3 && last - index >= step / 2),
+        );
     };
     return {
       logins: build(data?.logins),
@@ -567,9 +592,10 @@ export class AdminDashboardHome {
     return buildScale(max, true);
   });
 
-  private readonly revenueScale = computed(() =>
-    buildScale(Math.max(0, ...(this.dashboardData?.revenue?.values ?? [])), false),
-  );
+  private readonly revenueScale = computed(() => {
+    const max = Math.max(0, ...(this.dashboardData?.revenue?.values ?? []));
+    return buildScale(max, max === 0); // no revenue: whole-number ticks 0 - 6
+  });
 
   get loginTicks(): number[] {
     return this.loginScale().ticks;
@@ -738,54 +764,73 @@ export class AdminDashboardHome {
     return PLOT_BOTTOM - (Math.min(value, scale.top) / scale.top) * (PLOT_BOTTOM - PLOT_TOP);
   }
 
-  private toLoadedState(
-    data: AdminDashboardData | null,
-    request: DashboardRequest,
-  ): DashboardState {
+  /** Loads one dashboard state for the selected period. */
+  private loadState(request: DashboardRequest): Observable<DashboardState> {
+    // Calculated on every load, so "Today", "This Week" etc. stay correct after midnight.
+    const range = dateRangeForPeriod(request.period, request.range!.from, request.range!.to)!;
+    const apiPeriods = apiPeriodsFor(request.period, range);
+
+    const attempt = (index: number, first?: AdminDashboardData | null): Observable<DashboardState> =>
+      this.api.getAdminDashboard(apiPeriods[index]).pipe(
+        switchMap((data) => {
+          const isLast = index === apiPeriods.length - 1;
+          const filtered = data ? this.filterData(data, range, isLast) : null;
+          if (filtered) return of(this.toLoadedState(filtered));
+          if (!isLast) return attempt(index + 1, first ?? data);
+          return of(this.toFallbackState(first ?? data, request.period));
+        }),
+      );
+
+    return attempt(0);
+  }
+
+  /** Keeps only the selected dates in the three charts. null = this report can't answer the selection. */
+  private filterData(
+    data: AdminDashboardData,
+    range: DateRange,
+    isLast: boolean,
+  ): AdminDashboardData | null {
+    const allEmpty = [data.logins, data.newSignups, data.revenue].every(
+      (series) => series.labels.length === 0 && series.values.length === 0,
+    );
+    // A completely empty report is accepted as "no data" only after the bigger reports were tried.
+    if (allEmpty && !isLast) return null;
+
+    const logins = filterDailySeries(data.logins, range);
+    const newSignups = filterDailySeries(data.newSignups, range);
+    const revenue = filterDailySeries(data.revenue, range);
+    if (!logins || !newSignups || !revenue) return null;
+
+    return { ...data, logins, newSignups, revenue };
+  }
+
+  /** The Time Period changes only Logins, New Signups and Revenue; the other fields always stay. */
+  private toLoadedState(data: AdminDashboardData | null, notice?: string): DashboardState {
     const summary: DashboardSummary = {
       userDistribution: data?.userDistribution ?? null,
       courseCompletionRate: data?.courseCompletionRate ?? null,
       onlineUsers: data?.onlineUsers ?? null,
       averageLearningTime: data?.averageLearningTime ?? null,
     };
+    return { status: 'loaded', data, summary, notice };
+  }
 
-    if (
-      request.period === 'Last 7 Days' ||
-      request.period === 'Last 30 Days' ||
-      request.period === 'Last Year' ||
-      request.period === 'This Week' ||
-      request.period === 'This Month'
-    ) {
-      return { status: 'loaded', data, summary };
-    }
-    if (!data || !request.range) return { status: 'loaded', data, summary };
+  /** No daily records for the selection: show the API report as it is. */
+  private toFallbackState(data: AdminDashboardData | null, period: PeriodLabel): DashboardState {
+    // These periods are the API's own reports.
+    const isApiPeriod =
+      period === 'Last 7 Days' ||
+      period === 'This Week' ||
+      period === 'This Month' ||
+      period === 'Last Year';
 
-    const logins = filterDailySeries(data.logins, request.range);
-    const newSignups = filterDailySeries(data.newSignups, request.range);
-    const revenue =
-      data.revenue.labels.length === 0 && data.revenue.values.length === 0
-        ? { labels: [], values: [], total: 0 }
-        : filterDailySeries(data.revenue, request.range);
-    if (!logins || !newSignups || !revenue) {
-      return {
-        status: 'loaded',
-        data,
-        summary,
-        notice:
-          `The dashboard API returned a ${data.period} report without daily records for this selection. ` +
-          `Showing the available ${data.period} report.`,
-      };
-    }
-    return {
-      status: 'loaded',
-      data: { ...data, logins, newSignups, revenue },
-      summary: {
-        userDistribution: null,
-        courseCompletionRate: null,
-        onlineUsers: null,
-        averageLearningTime: null,
-      },
-    };
+    return this.toLoadedState(
+      data,
+      isApiPeriod || !data
+        ? undefined
+        : `The dashboard API returned a ${data.period} report without daily records for this selection. ` +
+            `Showing the available ${data.period} report.`,
+    );
   }
 
   private toErrorState(error: unknown, online: boolean): DashboardState {
