@@ -259,7 +259,9 @@ export class LearnerDashboardHome implements OnInit, AfterViewInit, OnDestroy {
     return document.documentElement;
   }
 
-  loadDashboard(): void {
+    loadDashboard(): void {
+    if (this.loading()) return; // ignore repeated Retry clicks while a request is running
+
     this.loading.set(true);
     this.error.set('');
 
@@ -282,17 +284,28 @@ export class LearnerDashboardHome implements OnInit, AfterViewInit, OnDestroy {
           this.dashboard.set(null);
           this.progress.set(0);
 
-          this.error.set(
-            err.status === 0
-              ? 'Network error. Please check your internet connection.'
-              : err.status === 401
-                ? 'Your session has expired. Please log in again.'
-                : 'Unable to load dashboard data. Please try again.'
-          );
+          this.error.set(this.getErrorMessage(err));
+          // The error view has a different height, so fit again to keep Retry visible.
+          requestAnimationFrame(() => this.fitToViewport());
         }
       });
   }
 
+  private getErrorMessage(err: { status?: number; name?: string }): string {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return 'Network connection lost. Please check your internet connection and click Retry.';
+    }
+    if (err?.name === 'TimeoutError') {
+      return 'The server is taking too long to respond. Please click Retry.';
+    }
+    if (err?.status === 0 || [502, 503, 504].includes(err?.status ?? -1)) {
+      return 'Unable to connect to the server. Please click Retry after some time.';
+    }
+    if (err?.status === 401) {
+      return 'Your session has expired. Please log in again.';
+    }
+    return 'Unable to load dashboard data. Please click Retry.';
+  }
   /** Eased 0 -> 1 tween that drives the number count-up and the doughnut sweep. */
   private startProgress(): void {
     cancelAnimationFrame(this.rafId);
